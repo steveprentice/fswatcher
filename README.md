@@ -15,10 +15,12 @@
 ## Usage
 
 ```bash
-go run ./cmd/fswatcher [flags] [path]
+go run ./cmd/fswatcher [flags] [path ...]
 ```
 
-If `path` is omitted, current directory is used.
+If no paths are provided, current directory is used.
+If multiple paths are provided, each directory is watched concurrently.
+In multi-path mode, displayed paths are prefixed with the source root.
 
 ### Common flags
 

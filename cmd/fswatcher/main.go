@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -49,12 +50,6 @@ func main() {
 	flag.Usage = usage
 	flag.Parse()
 
-	if flag.NArg() > 1 {
-		fmt.Fprintln(os.Stderr, "expected zero or one path argument")
-		usage()
-		os.Exit(2)
-	}
-
 	cfg.Mode = strings.ToLower(strings.TrimSpace(cfg.Mode))
 	cfg.Format = strings.ToLower(strings.TrimSpace(cfg.Format))
 	cfg.Ignore = append(cfg.Ignore, ignores...)
@@ -67,71 +62,90 @@ func main() {
 		os.Exit(2)
 	}
 
-	root := "."
-	if flag.NArg() == 1 {
-		root = flag.Arg(0)
-	}
-
-	absRoot, err := filepath.Abs(root)
+	roots, err := resolveRoots(flag.Args())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to resolve path %q: %v\n", root, err)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
-	info, err := os.Stat(absRoot)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to access path %q: %v\n", absRoot, err)
-		os.Exit(1)
-	}
-	if !info.IsDir() {
-		fmt.Fprintf(os.Stderr, "path is not a directory: %q\n", absRoot)
-		os.Exit(1)
-	}
-	cfg.Root = absRoot
 
 	matcher := config.NewIgnoreMatcher(cfg.Ignore, cfg.IgnorePresets)
-	watcher, err := watch.New(watch.Config{
-		Root:      cfg.Root,
-		Recursive: cfg.Recursive,
-		Ignore:    matcher,
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to initialize watcher: %v\n", err)
-		os.Exit(1)
-	}
-	defer watcher.Close()
-
-	diffEngine, err := diff.NewEngine(diff.Config{
-		Root:         cfg.Root,
-		ShowDiff:     cfg.ShowDiff,
-		MaxDiffBytes: cfg.MaxDiffBytes,
-		MaxFileBytes: cfg.MaxFileBytes,
-		DetectGit:    true,
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to initialize diff engine: %v\n", err)
-		os.Exit(1)
-	}
 
 	renderer := render.New(cfg.Format, os.Stdout, cfg.Syntax)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	renderer.Render(model.Event{
-		Timestamp: time.Now(),
-		Event:     "START",
-		Path:      filepath.ToSlash(cfg.Root),
-		Mode:      cfg.Mode,
-	})
+	type rootContext struct {
+		root   string
+		engine *diff.Engine
+	}
 
-	stream := watcher.Run(ctx)
+	rootContexts := make(map[string]rootContext, len(roots))
+	watchers := make([]*watch.Watcher, 0, len(roots))
+	streams := make([]<-chan watch.RawEvent, 0, len(roots))
+	multiRoot := len(roots) > 1
+
+	for _, root := range roots {
+		watcher, err := watch.New(watch.Config{
+			Root:      root,
+			Recursive: cfg.Recursive,
+			Ignore:    matcher,
+		})
+		if err != nil {
+			closeAll(watchers)
+			fmt.Fprintf(os.Stderr, "failed to initialize watcher for %q: %v\n", root, err)
+			os.Exit(1)
+		}
+		watchers = append(watchers, watcher)
+		streams = append(streams, watcher.Run(ctx))
+
+		engine, err := diff.NewEngine(diff.Config{
+			Root:         root,
+			ShowDiff:     cfg.ShowDiff,
+			MaxDiffBytes: cfg.MaxDiffBytes,
+			MaxFileBytes: cfg.MaxFileBytes,
+			DetectGit:    true,
+		})
+		if err != nil {
+			closeAll(watchers)
+			fmt.Fprintf(os.Stderr, "failed to initialize diff engine for %q: %v\n", root, err)
+			os.Exit(1)
+		}
+		rootContexts[root] = rootContext{
+			root:   root,
+			engine: engine,
+		}
+
+		startPath := filepath.ToSlash(root)
+		if multiRoot {
+			startPath = fmt.Sprintf("[%s] .", filepath.ToSlash(root))
+		}
+		renderer.Render(model.Event{
+			Timestamp: time.Now(),
+			Event:     "START",
+			Path:      startPath,
+			Mode:      cfg.Mode,
+		})
+	}
+	defer closeAll(watchers)
+
+	stream := mergeStreams(ctx, streams...)
 	for raw := range stream {
 		mapped := events.Map(raw, cfg.Mode)
+		rootCtx, ok := rootContexts[raw.Root]
+		if !ok && len(roots) == 1 {
+			rootCtx = rootContexts[roots[0]]
+			ok = true
+		}
 		for i := range mapped {
 			ev := mapped[i]
-			ev.Path = toDisplayPath(cfg.Root, ev.Path)
-			if cfg.ShowDiff {
-				diffEngine.Enrich(&ev)
+			if ok {
+				ev.Path = displayPath(rootCtx.root, ev.Path, multiRoot)
+			} else if ev.Path != "" {
+				ev.Path = filepath.ToSlash(ev.Path)
+			}
+			if cfg.ShowDiff && ok {
+				rootCtx.engine.Enrich(&ev)
 			}
 			renderer.Render(ev)
 		}
@@ -139,11 +153,25 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, "Usage: fswatcher [flags] [path]\n\n")
+	fmt.Fprintf(os.Stderr, "Usage: fswatcher [flags] [path ...]\n\n")
 	flag.PrintDefaults()
 }
 
+func displayPath(root, path string, includeRoot bool) string {
+	p := toDisplayPath(root, path)
+	if !includeRoot {
+		return p
+	}
+	if p == "" {
+		return fmt.Sprintf("[%s]", filepath.ToSlash(root))
+	}
+	return fmt.Sprintf("[%s] %s", filepath.ToSlash(root), p)
+}
+
 func toDisplayPath(root, path string) string {
+	if root == "" {
+		return filepath.ToSlash(path)
+	}
 	if path == "" {
 		return ""
 	}
@@ -161,4 +189,75 @@ func toDisplayPath(root, path string) string {
 	}
 
 	return filepath.ToSlash(rel)
+}
+
+func resolveRoots(args []string) ([]string, error) {
+	if len(args) == 0 {
+		args = []string{"."}
+	}
+
+	roots := make([]string, 0, len(args))
+	seen := make(map[string]struct{}, len(args))
+	for _, in := range args {
+		absRoot, err := filepath.Abs(in)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve path %q: %w", in, err)
+		}
+		info, err := os.Stat(absRoot)
+		if err != nil {
+			return nil, fmt.Errorf("failed to access path %q: %w", absRoot, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("path is not a directory: %q", absRoot)
+		}
+		absRoot = filepath.Clean(absRoot)
+		if _, exists := seen[absRoot]; exists {
+			continue
+		}
+		seen[absRoot] = struct{}{}
+		roots = append(roots, absRoot)
+	}
+
+	return roots, nil
+}
+
+func closeAll(watchers []*watch.Watcher) {
+	for _, w := range watchers {
+		_ = w.Close()
+	}
+}
+
+func mergeStreams(ctx context.Context, streams ...<-chan watch.RawEvent) <-chan watch.RawEvent {
+	out := make(chan watch.RawEvent, 256)
+	var wg sync.WaitGroup
+	wg.Add(len(streams))
+
+	for _, stream := range streams {
+		s := stream
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case ev, ok := <-s:
+					if !ok {
+						return
+					}
+					select {
+					case out <- ev:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		close(out)
+	}()
+
+	return out
 }

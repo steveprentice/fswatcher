@@ -20,6 +20,7 @@ type Config struct {
 
 type RawEvent struct {
 	Time  time.Time
+	Root  string
 	Path  string
 	Op    fsnotify.Op
 	IsDir bool
@@ -81,7 +82,7 @@ func (w *Watcher) Run(ctx context.Context) <-chan RawEvent {
 				if !ok {
 					return
 				}
-				out <- RawEvent{Time: time.Now(), Error: err}
+				out <- RawEvent{Time: time.Now(), Root: w.cfg.Root, Error: err}
 			}
 		}
 	}()
@@ -107,6 +108,7 @@ func (w *Watcher) handleEvent(out chan<- RawEvent, ev fsnotify.Event) {
 
 	out <- RawEvent{
 		Time:  time.Now(),
+		Root:  w.cfg.Root,
 		Path:  path,
 		Op:    ev.Op,
 		IsDir: isDir,
